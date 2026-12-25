@@ -1,0 +1,84 @@
+name: Build MobileBackupFix (iOS 15+)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        scheme: [rootful, rootless, roothide]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          brew install ldid dpkg
+
+      - name: Setup Theos (roothide fork)
+        run: |
+          git clone --recursive https://github.com/roothide/theos.git "$HOME/theos"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+
+      - name: Download iOS 16.5 SDK
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/sdk "$THEOS/sdks"
+          SDK_NAME="iPhoneOS16.5.sdk"
+          RELEASE_ASSET_URL="https://github.com/theos/sdks/releases/download/master-146e41f/${SDK_NAME}.tar.xz"
+
+          if curl -fsSL "$RELEASE_ASSET_URL" -o "/tmp/sdk/${SDK_NAME}.tar.xz"; then
+            tar -xJf "/tmp/sdk/${SDK_NAME}.tar.xz" -C /tmp/sdk
+          else
+            echo "Release asset not found; falling back to master archive..."
+            curl -fsSL https://github.com/theos/sdks/archive/master.tar.gz -o /tmp/sdk/sdks.tar.gz
+            tar -xzf /tmp/sdk/sdks.tar.gz -C /tmp/sdk --strip-components=2 "sdks-master/${SDK_NAME}" || true
+          fi
+
+          if [ ! -d "/tmp/sdk/${SDK_NAME}" ]; then
+            FOUND_SDK="$(find /tmp/sdk -maxdepth 3 -type d -name "${SDK_NAME}" | head -n 1 || true)"
+            test -n "$FOUND_SDK"
+            mv "$FOUND_SDK" "/tmp/sdk/${SDK_NAME}"
+          fi
+
+          rm -rf "$THEOS/sdks/${SDK_NAME}"
+          mv "/tmp/sdk/${SDK_NAME}" "$THEOS/sdks/"
+          ls -la "$THEOS/sdks"
+
+      - name: Select Xcode toolchain
+        run: |
+          DEVELOPER_DIR="$(xcode-select -p)"
+          TOOLCHAIN_BIN="$(xcrun --find clang | xargs dirname)"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          echo "TOOLCHAIN_BIN=$TOOLCHAIN_BIN" >> "$GITHUB_ENV"
+          echo "Using toolchain: $TOOLCHAIN_BIN"
+
+      - name: Build ${{ matrix.scheme }} .deb package
+        run: |
+          COMMON_ARGS=(
+            FINALPACKAGE=1
+            SDKVERSION=16.5
+            TARGET=iphone:clang:16.5:15.0
+            PREFIX="$TOOLCHAIN_BIN/"
+          )
+          if [ "${{ matrix.scheme }}" = "rootful" ]; then
+            make package "${COMMON_ARGS[@]}"
+          else
+            make package "${COMMON_ARGS[@]}" THEOS_PACKAGE_SCHEME="${{ matrix.scheme }}"
+          fi
+        env:
+          THEOS_DEVICE_IP: ""
+
+      - name: Upload ${{ matrix.scheme }} .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MobileBackupFix-${{ matrix.scheme }}-ios15-deb
+          path: packages/*.deb
